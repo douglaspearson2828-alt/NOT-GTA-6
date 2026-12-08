@@ -2,3 +2,6 @@ aiohttp
 mss
 Pillow
 vgamepad
+av
+dxcam
+numpy

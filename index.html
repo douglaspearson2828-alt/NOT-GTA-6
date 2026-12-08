@@ -41,7 +41,28 @@
 <script>
 const $ = id => document.getElementById(id);
 const canvas = $('screen'), ctx = canvas.getContext('2d');
-let ws, lastPad = '';
+let ws, lastPad = '', useVideo = 'VideoDecoder' in window, decoder = null, stamp = 0;
+
+const setQuality = () => send({ t: 'quality', q: $('quality').value, video: useVideo });
+function size(w, h) { if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; } }
+function closeDecoder() { if (decoder && decoder.state !== 'closed') decoder.close(); decoder = null; }
+function fallBack() {
+  if (!useVideo) return;
+  useVideo = false; closeDecoder(); setQuality();
+  $('info').textContent = 'Video not supported here, using picture mode';
+}
+function playVideo(data, key) {
+  try {
+    if (!decoder) {
+      if (!key) return;
+      decoder = new VideoDecoder({
+        output: f => { size(f.displayWidth, f.displayHeight); ctx.drawImage(f, 0, 0); f.close(); },
+        error: fallBack });
+      decoder.configure({ codec: 'avc1.42E02A', optimizeForLatency: true });
+    }
+    decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: stamp++, data }));
+  } catch (err) { fallBack(); }
+}
 
 async function address() {
   if (['127.0.0.1', 'localhost'].includes(location.hostname)) return 'ws://' + location.host + '/ws';
@@ -64,13 +85,16 @@ $('login').onsubmit = async e => {
   if (ws) ws.close();
   const sock = ws = new WebSocket(url);
   let reason = 'Disconnected.';
-  sock.binaryType = 'blob';
+  sock.binaryType = 'arraybuffer';
+  closeDecoder();
   sock.onopen = () => sock.send(JSON.stringify({ password }));
   sock.onmessage = async ({ data }) => {
     if (typeof data !== 'string') {
+      const kind = new Uint8Array(data, 0, 1)[0], body = new Uint8Array(data, 1);
+      if (kind) { send({ t: 'ack' }); if (useVideo) playVideo(body, kind === 1); return; }
       try {
-        const img = await createImageBitmap(data);
-        if (canvas.width !== img.width || canvas.height !== img.height) { canvas.width = img.width; canvas.height = img.height; }
+        const img = await createImageBitmap(new Blob([body], { type: 'image/jpeg' }));
+        size(img.width, img.height);
         ctx.drawImage(img, 0, 0);
         img.close();
       } finally { send({ t: 'ack' }); }
@@ -81,7 +105,7 @@ $('login').onsubmit = async e => {
       $('password').value = '';
       $('login').hidden = true; $('session').hidden = false;
       lastPad = '';
-      send({ t: 'quality', q: $('quality').value });
+      setQuality();
       canvas.focus();
     } else if (m.t === 'error') { reason = m.message; $('info').textContent = m.message; }
   };
@@ -94,7 +118,7 @@ $('login').onsubmit = async e => {
 };
 
 $('leave').onclick = () => ws.close();
-$('quality').onchange = e => { send({ t: 'quality', q: e.target.value }); canvas.focus(); };
+$('quality').onchange = () => { closeDecoder(); setQuality(); canvas.focus(); };
 $('full').onclick = async () => {
   await $('session').requestFullscreen();
   if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});

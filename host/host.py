@@ -1,9 +1,13 @@
 """Remote control host. Runs only while its window is open. Close it to cut all access."""
-import asyncio, ctypes, hashlib, hmac, io, json, os, re, secrets, shutil, subprocess, sys, threading, time
+import asyncio, ctypes, fractions, hashlib, hmac, io, json, os, re, secrets, shutil, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 
+import av
+import dxcam
 import mss
+import numpy
 from aiohttp import web, WSMsgType
 from PIL import Image
 
@@ -162,34 +166,98 @@ class Inputs:
 class State:
     fails, locked_until, client, status = 0, 0.0, None, "Starting..."
 
-QUALITY = {"low": (854, 35, 15), "medium": (1280, 45, 24), "high": (1600, 65, 30)}
+# name: (max width, frames per second, video bits per second, picture-mode JPEG quality)
+QUALITY = {"low": (854, 30, 1_200_000, 35), "medium": (1280, 45, 3_000_000, 45),
+           "high": (1600, 60, 6_000_000, 65)}
 
-def grab(sct, width, quality):
-    shot = sct.grab(sct.monitors[1])
-    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-    if img.width > width:
-        img = img.resize((width, round(img.height * width / img.width)), Image.BILINEAR)
+class Screen:
+    """Main screen as a BGRA array. Uses fast GPU capture, falls back to mss."""
+    def __init__(self):
+        self.cam, self.sct, self.last = None, None, None
+        try:
+            self.cam = dxcam.create(output_color="BGRA")
+        except Exception:
+            pass
+
+    def grab(self):
+        if self.cam is not None:
+            try:
+                frame = self.cam.grab()  # None when nothing changed
+                if frame is not None:
+                    self.last = frame
+                if self.last is not None:
+                    return self.last
+            except Exception:
+                self.cam = None
+        if self.sct is None:
+            self.sct = mss.mss()
+        return numpy.asarray(self.sct.grab(self.sct.monitors[1]))
+
+class Encoder:
+    """H.264 on the graphics card if possible. Output starts with 1 (keyframe) or 2."""
+    def __init__(self, width, height, fps, bitrate):
+        for name, options in (
+                ("h264_nvenc", {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0",
+                                "rc": "cbr", "profile": "baseline", "forced-idr": "1"}),
+                ("libx264", {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline"})):
+            try:
+                c = av.CodecContext.create(name, "w")
+                c.width, c.height, c.pix_fmt = width, height, "yuv420p"
+                c.time_base, c.framerate = fractions.Fraction(1, fps), fps
+                c.bit_rate, c.gop_size, c.max_b_frames = bitrate, fps * 4, 0
+                c.options = options
+                c.open()
+                break
+            except Exception:
+                if name == "libx264":
+                    raise
+        self.codec, self.count = c, 0
+
+    def encode(self, frame):
+        picture = av.VideoFrame.from_ndarray(frame, format="bgra").reformat(
+            self.codec.width, self.codec.height, "yuv420p", interpolation="FAST_BILINEAR")
+        picture.pts = self.count
+        self.count += 1
+        return [(b"\x01" if p.is_keyframe else b"\x02") + bytes(p) for p in self.codec.encode(picture)]
+
+def picture(frame, width, height, quality):
+    img = Image.frombuffer("RGB", (frame.shape[1], frame.shape[0]), frame.tobytes(), "raw", "BGRX", 0, 1)
     out = io.BytesIO()
-    img.save(out, "JPEG", quality=quality)
-    return out.getvalue()
+    img.resize((width, height), Image.BILINEAR).save(out, "JPEG", quality=quality)
+    return b"\x00" + out.getvalue()
 
 async def stream(ws, view):
-    """Send a frame only after the page confirms earlier ones, so slow links never pile up lag."""
-    from concurrent.futures import ThreadPoolExecutor
+    """Send more only after the page confirms earlier frames, so slow links never pile up lag."""
     loop, pool = asyncio.get_running_loop(), ThreadPoolExecutor(1)
-    sct = await loop.run_in_executor(pool, mss.mss)
-    last, last_sent = None, 0.0
+    screen = await loop.run_in_executor(pool, Screen)
+    encoder, setting, last, last_sent = None, None, None, 0.0
+
+    def produce():
+        nonlocal encoder, setting, last, last_sent
+        width, fps, bitrate, jpeg = QUALITY[view["quality"]]
+        frame = screen.grab()
+        full_h, full_w = frame.shape[:2]
+        width = min(width, full_w) // 2 * 2
+        height = round(full_h * width / full_w) // 2 * 2
+        wanted = (view["quality"], view["video"], width, height)
+        if wanted != setting:
+            setting, last = wanted, None
+            encoder = Encoder(width, height, fps, bitrate) if view["video"] else None
+        # skip a screen that has not changed, but refresh now and then
+        if frame is last and time.monotonic() - last_sent < 0.5:
+            return []
+        last, last_sent = frame, time.monotonic()
+        return encoder.encode(frame) if encoder else [picture(frame, width, height, jpeg)]
+
     try:
         while not ws.closed:
-            width, quality, fps = QUALITY[view["quality"]]
             start = loop.time()
-            if view["pending"] < 2:
-                frame = await loop.run_in_executor(pool, grab, sct, width, quality)
-                if frame != last or start - last_sent > 2:
+            fps = QUALITY[view["quality"]][1]
+            if view["video"] is not None and view["pending"] < (6 if view["video"] else 2):
+                for data in await loop.run_in_executor(pool, produce):
                     view["pending"] += 1
-                    await ws.send_bytes(frame)
-                    last, last_sent = frame, start
-            await asyncio.sleep(max(0.005, 1 / fps - (loop.time() - start)))
+                    await ws.send_bytes(data)
+            await asyncio.sleep(max(0.001, 1 / fps - (loop.time() - start)))
     finally:
         pool.shutdown(wait=False)
 
@@ -226,7 +294,7 @@ async def socket(request):
         await State.client.close()  # newest login wins
 
     State.client = ws
-    inputs, view = Inputs(), {"quality": "medium", "pending": 0}
+    inputs, view = Inputs(), {"quality": "medium", "video": None, "pending": 0}
     await ws.send_json({"t": "ok"})
     sender = asyncio.create_task(stream(ws, view))
     try:
@@ -238,7 +306,7 @@ async def socket(request):
                 if m.get("t") == "ack":
                     view["pending"] = max(0, view["pending"] - 1)
                 elif m.get("t") == "quality" and m.get("q") in QUALITY:
-                    view["quality"] = m["q"]
+                    view["quality"], view["video"] = m["q"], bool(m.get("video"))
                 elif State.client is ws:
                     inputs.apply(m)
                     if m.get("t") == "pad" and inputs.pad.error:
@@ -346,7 +414,12 @@ def main():
         field.insert(0, password)
         field.config(state="readonly")
         field.pack(padx=20)
-        tk.Button(box, text="I've got it", command=box.destroy).pack(pady=12)
+        def copy_and_close():
+            root.clipboard_clear()
+            root.clipboard_append(password)
+            root.update()
+            box.destroy()
+        tk.Button(box, text="Copy and continue", command=copy_and_close).pack(pady=12)
         root.wait_window(box)
         root.deiconify()
 
