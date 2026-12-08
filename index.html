@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src https://api.github.com wss://*.trycloudflare.com ws://127.0.0.1:* ws://localhost:*">
+<title>My PC</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#eee;font:15px system-ui,sans-serif}
+  [hidden]{display:none!important}
+  #login{display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;height:100%}
+  input,button,select{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #555;background:#222;color:#eee}
+  button{cursor:pointer}
+  #session{display:flex;flex-direction:column;height:100%}
+  #bar{display:flex;gap:8px;align-items:center;padding:6px;flex-wrap:wrap}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000}
+  canvas{max-width:100%;max-height:100%;outline:none;touch-action:none}
+</style>
+</head>
+<body>
+<form id="login">
+  <h2>My PC</h2>
+  <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+  <button>Connect</button>
+  <div id="message" role="status"></div>
+</form>
+<div id="session" hidden>
+  <div id="bar">
+    <select id="quality" aria-label="Quality">
+      <option value="low">Low (slow internet)</option>
+      <option value="medium" selected>Medium</option>
+      <option value="high">High</option>
+    </select>
+    <button id="full">Fullscreen</button>
+    <button id="lock">Game mouse</button>
+    <button id="leave">Disconnect</button>
+    <span id="info">Controller: press any button on it</span>
+  </div>
+  <div id="stage"><canvas id="screen" tabindex="0"></canvas></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d');
+let ws, lastPad = '';
+
+async function address() {
+  if (['127.0.0.1', 'localhost'].includes(location.hostname)) return 'ws://' + location.host + '/ws';
+  const res = await fetch('https://api.github.com/repos/douglaspearson2828-alt/NOT-GTA-6/contents/address.json?ref=address',
+    { headers: { Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' });
+  if (!res.ok) throw new Error('Could not find your PC. Is the host program running?');
+  const { url } = await res.json();
+  if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url)) throw new Error('Your PC is offline.');
+  return url.replace('https', 'wss') + '/ws';
+}
+
+const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+
+$('login').onsubmit = async e => {
+  e.preventDefault();
+  const password = $('password').value;
+  $('message').textContent = 'Connecting...';
+  let url;
+  try { url = await address(); } catch (err) { $('message').textContent = err.message; return; }
+  if (ws) ws.close();
+  const sock = ws = new WebSocket(url);
+  let reason = 'Disconnected.';
+  sock.binaryType = 'blob';
+  sock.onopen = () => sock.send(JSON.stringify({ password }));
+  sock.onmessage = async ({ data }) => {
+    if (typeof data !== 'string') {
+      try {
+        const img = await createImageBitmap(data);
+        if (canvas.width !== img.width || canvas.height !== img.height) { canvas.width = img.width; canvas.height = img.height; }
+        ctx.drawImage(img, 0, 0);
+        img.close();
+      } finally { send({ t: 'ack' }); }
+      return;
+    }
+    const m = JSON.parse(data);
+    if (m.t === 'ok') {
+      $('password').value = '';
+      $('login').hidden = true; $('session').hidden = false;
+      lastPad = '';
+      send({ t: 'quality', q: $('quality').value });
+      canvas.focus();
+    } else if (m.t === 'error') { reason = m.message; $('info').textContent = m.message; }
+  };
+  sock.onclose = () => {
+    if (sock !== ws) return;
+    $('session').hidden = true; $('login').hidden = false;
+    $('message').textContent = reason;
+    if (document.pointerLockElement) document.exitPointerLock();
+  };
+};
+
+$('leave').onclick = () => ws.close();
+$('quality').onchange = e => { send({ t: 'quality', q: e.target.value }); canvas.focus(); };
+$('full').onclick = async () => {
+  await $('session').requestFullscreen();
+  if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
+  canvas.focus();
+};
+$('lock').onclick = () => { canvas.focus(); canvas.requestPointerLock(); };
+
+const locked = () => document.pointerLockElement === canvas;
+function position(e) {
+  const r = canvas.getBoundingClientRect();
+  return { t: 'move', x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+}
+canvas.onpointermove = e => send(locked() ? { t: 'rel', dx: e.movementX, dy: e.movementY } : position(e));
+canvas.onmousedown = e => { e.preventDefault(); canvas.focus(); if (!locked()) send(position(e)); send({ t: 'button', b: e.button, down: true }); };
+window.addEventListener('mouseup', e => { if (!$('session').hidden && (e.target === canvas || locked())) send({ t: 'button', b: e.button, down: false }); });
+canvas.onpointerdown = e => canvas.setPointerCapture(e.pointerId);
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.addEventListener('wheel', e => { e.preventDefault(); send({ t: 'wheel', d: -Math.sign(e.deltaY) * 120 }); }, { passive: false });
+for (const type of ['keydown', 'keyup'])
+  canvas.addEventListener(type, e => { e.preventDefault(); send({ t: 'key', code: e.code, down: type === 'keydown' }); });
+
+function releaseAll() {
+  for (const code of ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space'])
+    send({ t: 'key', code, down: false });
+}
+canvas.addEventListener('blur', releaseAll);
+
+function pollPad() {
+  if ($('session').hidden) return;
+  const pad = [...navigator.getGamepads()].find(p => p && p.mapping === 'standard');
+  if (!pad && !lastPad) return;
+  const round = v => Math.abs(v) < 0.08 ? 0 : Math.round(v * 100) / 100;
+  const state = pad && !document.hidden
+    ? { t: 'pad', buttons: pad.buttons.map(b => Math.round(b.value * 100) / 100), axes: pad.axes.map(round) }
+    : { t: 'pad', buttons: [], axes: [] };
+  const text = JSON.stringify(state);
+  if (text !== lastPad) { send(state); lastPad = text; $('info').textContent = pad ? 'Controller connected' : 'Controller disconnected'; }
+}
+setInterval(pollPad, 16);
+</script>
+</body>
+</html>

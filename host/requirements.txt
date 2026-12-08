@@ -1,0 +1,4 @@
+aiohttp
+mss
+Pillow
+vgamepad
