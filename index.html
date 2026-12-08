@@ -148,14 +148,17 @@ canvas.addEventListener('blur', releaseAll);
 
 function pollPad() {
   if ($('session').hidden) return;
-  const pad = [...navigator.getGamepads()].find(p => p && p.mapping === 'standard');
+  const pads = [...navigator.getGamepads()].filter(p => p && p.connected);
+  const pad = pads.find(p => p.mapping === 'standard') || pads[0];
   if (!pad && !lastPad) return;
   const round = v => Math.abs(v) < 0.08 ? 0 : Math.round(v * 100) / 100;
   const state = pad && !document.hidden
     ? { t: 'pad', buttons: pad.buttons.map(b => Math.round(b.value * 100) / 100), axes: pad.axes.map(round) }
     : { t: 'pad', buttons: [], axes: [] };
   const text = JSON.stringify(state);
-  if (text !== lastPad) { send(state); lastPad = text; $('info').textContent = pad ? 'Controller connected' : 'Controller disconnected'; }
+  if (text === lastPad) return;
+  if (!lastPad !== !pad) $('info').textContent = pad ? 'Controller connected' : 'Controller disconnected';
+  send(state); lastPad = pad ? text : '';
 }
 setInterval(pollPad, 16);
 </script>

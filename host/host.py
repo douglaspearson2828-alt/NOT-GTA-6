@@ -309,7 +309,8 @@ async def socket(request):
                     view["quality"], view["video"] = m["q"], bool(m.get("video"))
                 elif State.client is ws:
                     inputs.apply(m)
-                    if m.get("t") == "pad" and inputs.pad.error:
+                    if m.get("t") == "pad" and inputs.pad.error and not view.get("pad_warned"):
+                        view["pad_warned"] = True
                         await ws.send_json({"t": "error", "message": "Controller unavailable: " + inputs.pad.error})
             except (ValueError, KeyError, TypeError):
                 pass
