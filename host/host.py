@@ -23,7 +23,7 @@ try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
     pass
-user32 = ctypes.windll.user32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 # ---------- password ----------
 def scrypt(password, salt):
@@ -59,8 +59,14 @@ class _U(ctypes.Union):
 class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _U)]
 
+INPUT_ERROR = ""  # set when Windows refuses injected input, shown on the page once
+
 def _send(inp):
-    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+    global INPUT_ERROR
+    if user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) != 1:
+        code = ctypes.get_last_error() or ctypes.GetLastError()
+        INPUT_ERROR = ("Windows blocked input (error %d)." % code) + (
+            " Run start.bat as administrator." if code in (0, 5) else "")
 
 def mouse(flags, dx=0, dy=0, data=0):
     _send(INPUT(0, _U(mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0))))
@@ -309,6 +315,9 @@ async def socket(request):
                     view["quality"], view["video"] = m["q"], bool(m.get("video"))
                 elif State.client is ws:
                     inputs.apply(m)
+                    if INPUT_ERROR and not view.get("input_warned"):
+                        view["input_warned"] = True
+                        await ws.send_json({"t": "error", "message": INPUT_ERROR})
                     if m.get("t") == "pad" and inputs.pad.error and not view.get("pad_warned"):
                         view["pad_warned"] = True
                         await ws.send_json({"t": "error", "message": "Controller unavailable: " + inputs.pad.error})
