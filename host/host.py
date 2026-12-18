@@ -174,7 +174,8 @@ class State:
 
 # name: (max width, frames per second, video bits per second, picture-mode JPEG quality)
 QUALITY = {"low": (854, 30, 1_200_000, 35), "medium": (1280, 45, 3_000_000, 45),
-           "high": (1600, 60, 6_000_000, 65)}
+           "high": (1600, 60, 6_000_000, 65),
+           "720p30": (1280, 30, 5_000_000, 60), "1080p30": (1920, 30, 10_000_000, 70)}
 
 class Screen:
     """Main screen as a BGRA array. Uses fast GPU capture, falls back to mss."""
